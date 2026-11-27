@@ -41,10 +41,10 @@ const S = {
   // pick their own, and it's never sent to the server — the relay just
   // exposes one audio endpoint per tier and this client opens the one it
   // wants (see Engine.setStreamQuality). Persisted in the Store under
-  // 'nl_stream_quality'; defaults to the highest tier. `qualities` is the
+  // 'nl_stream_quality'; defaults to 'high' (Opus 510 kbps; 'highest' is raw PCM). `qualities` is the
   // server's tier list ([{ id, bitrate, label }], best first) from
   // /api/quic-info, filled in when the lobby audio connects.
-  streamQuality: 'highest',
+  streamQuality: 'high',
   qualities: [],
 
   // PCM engine

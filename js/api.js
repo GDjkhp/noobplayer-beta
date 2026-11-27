@@ -375,7 +375,7 @@ const LobbyAPI = {
 
   // Builds the actual WebTransport URL for one lobby's audio session at
   // the given quality tier (an id from info.qualities; unknown/missing
-  // falls back to the server's default, i.e. highest).
+  // falls back to the server's default tier).
   // WebTransport always uses an https:// URL even though the real
   // transport underneath is QUIC/UDP on its own port (see QUIC_PORT in
   // config.py) — and per the WebTransport spec, serverCertificateHashes
@@ -400,7 +400,7 @@ const LobbyAPI = {
     }
     // One endpoint per quality tier. Servers that predate tiers have no
     // `qualityPath`/`qualities` and just serve the single plain path.
-    const tier = (info.qualities || []).some(q => q.id === quality) ? quality : (info.default || 'highest');
+    const tier = (info.qualities || []).some(q => q.id === quality) ? quality : (info.default || 'high');
     const path = (info.qualityPath && info.qualities && info.qualities.length)
       ? info.qualityPath.replace('{code}', code).replace('{quality}', encodeURIComponent(tier))
       : info.path.replace('{code}', code);

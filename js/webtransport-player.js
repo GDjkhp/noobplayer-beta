@@ -45,9 +45,10 @@ const WT_SWITCH_TIMEOUT_MS = 10000; // whole quality switch (connect + handoff)
    but only while this session is the ACTIVE one (a pending session is
    just tracking the timeline until it takes over — see _handoff). */
 class WtSession {
-  constructor(player, quality) {
+  constructor(player, quality, codec) {
     this.p = player;
     this.quality = quality;
+    this.raw = codec === 'pcm';      // lossless tier: 0x02 packets carry PCM, no decoder needed
     this.transport = null;
     this.decoder = null;
     this.live = false;              // WebTransport session open and not yet dropped
@@ -71,16 +72,18 @@ class WtSession {
     // the self-heal loop doesn't spin forever on them.
     const unsupported = (msg) => Object.assign(new Error(msg), { nonRetryable: true });
     if (typeof WebTransport === 'undefined') throw unsupported('this browser has no WebTransport (needed for the lobby audio stream)');
-    if (typeof AudioDecoder === 'undefined') throw unsupported('this browser has no WebCodecs AudioDecoder (needed for the Opus lobby stream)');
-    const cfg = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 };
-    const sup = await AudioDecoder.isConfigSupported(cfg);
-    if (!sup.supported) throw unsupported('this browser cannot decode Opus via WebCodecs');
-    if (this.closed) throw new Error('session closed');
-    this.decoder = new AudioDecoder({
-      output: (ad) => this._onDecoded(ad),
-      error: (e) => { if (!this.closed) console.warn('Opus decoder error:', e); },
-    });
-    this.decoder.configure(cfg);
+    if (!this.raw && typeof AudioDecoder === 'undefined') throw unsupported('this browser has no WebCodecs AudioDecoder (needed for the Opus lobby stream)');
+    if (!this.raw) {
+      const cfg = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 };
+      const sup = await AudioDecoder.isConfigSupported(cfg);
+      if (!sup.supported) throw unsupported('this browser cannot decode Opus via WebCodecs');
+      if (this.closed) throw new Error('session closed');
+      this.decoder = new AudioDecoder({
+        output: (ad) => this._onDecoded(ad),
+        error: (e) => { if (!this.closed) console.warn('Opus decoder error:', e); },
+      });
+      this.decoder.configure(cfg);
+    }
 
     const bytes = certHashHex.match(/../g).map((h) => parseInt(h, 16));
     this.transport = new WebTransport(url, {
@@ -123,7 +126,9 @@ class WtSession {
 
   // Messages: [uint16 BE length][type u8][body]. type 0 = Opus packet,
   // type 1 = timeline sync [flags u8][positionMs f64 BE] (bit0 running,
-  // bit1 cut). Stream reads can split/merge messages arbitrarily.
+  // bit1 cut), type 2 = raw s16le stereo PCM frame (the lossless tier —
+  // "decoded" on the spot, in stream order). Stream reads can split/merge
+  // messages arbitrarily.
   _ingest(chunk) {
     let buf = chunk;
     if (this.rx.length) {
@@ -145,6 +150,9 @@ class WtSession {
           } catch (e) { console.warn('Opus decode failed:', e); }
         }
         this.ts += WT_FRAME_MS * 1000;
+      } else if (msg[0] === 2 && this.raw && len > 4) {
+        this._onDecoded(this._pcmFrame(msg.subarray(1)));
+        this.ts += WT_FRAME_MS * 1000;
       } else if (msg[0] === 1 && len >= 10) {
         const dv = new DataView(msg.buffer, msg.byteOffset, msg.byteLength);
         const flags = msg[1];
@@ -164,6 +172,24 @@ class WtSession {
         this.evTimer = setTimeout(() => { this.evTimer = null; this._applyEvents(Infinity); }, 80);
       }
     }
+  }
+
+  // Wraps a raw PCM frame in the bits of AudioData the player reads, so it
+  // flows through the exact same path (timeline events, handoff, catch-up)
+  // as a decoded Opus frame.
+  _pcmFrame(b) {
+    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    const n = b.byteLength >> 2;
+    return {
+      timestamp: this.ts,
+      numberOfFrames: n,
+      numberOfChannels: 2,
+      copyTo(dst, opts) {
+        const ch = opts && opts.planeIndex ? 1 : 0;
+        for (let i = 0; i < n; i++) dst[i] = dv.getInt16(i * 4 + ch * 2, true) / 32768;
+      },
+      close() {},
+    };
   }
 
   _applyEvents(uptoTs) {
@@ -219,11 +245,11 @@ class WebTransportPlayer {
     this._anchorPaused = true;
   }
 
-  async connect(url, certHashHex, quality = 'highest') {
+  async connect(url, certHashHex, quality = 'high', codec = 'opus') {
     await this._pcmReady;
     if (this._s) { this._s.close(); this._s = null; }
     this._abortSwitch(new Error('reconnecting'));
-    const s = new WtSession(this, quality);
+    const s = new WtSession(this, quality, codec);
     this._s = s;
     try {
       await s.open(url, certHashHex);
@@ -242,13 +268,13 @@ class WebTransportPlayer {
      boundary. Resolves once the new stream is the one playing; rejects
      (old stream untouched) if it can't connect, and with
      `.superseded = true` if a newer switch replaced this one. */
-  async switchStream(url, certHashHex, quality) {
+  async switchStream(url, certHashHex, quality, codec = 'opus') {
     await this._pcmReady;
     if (this._closed) throw new Error('player closed');
-    if (!this._s) return this.connect(url, certHashHex, quality);
+    if (!this._s) return this.connect(url, certHashHex, quality, codec);
     if (this._s.quality === quality) { this._abortSwitch(Object.assign(new Error('superseded'), { superseded: true })); return; }
     this._abortSwitch(Object.assign(new Error('superseded'), { superseded: true }));
-    const s = new WtSession(this, quality);
+    const s = new WtSession(this, quality, codec);
     this._next = s;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this._failSwitch(s, new Error('timed out switching stream quality')), WT_SWITCH_TIMEOUT_MS);

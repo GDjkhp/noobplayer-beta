@@ -115,11 +115,13 @@ struct QState {
 }
 
 /// Fans the real-time-paced PCM out to every listener, Opus-encoded ONCE per quality
-/// tier that currently has listeners (see config::QUIC_QUALITIES).
+/// tier that currently has listeners (see config::QUIC_QUALITIES); the PCM tier skips
+/// Opus and sends the frames raw.
 ///
 /// Wire format on each listener's single unidirectional stream: a sequence of
 /// `[uint16 BE length][payload]`, where payload[0] is a type:
 ///   0x00  Opus packet (20ms) — payload[1:] is the packet
+///   0x02  raw PCM frame (20ms, s16le interleaved stereo) — payload[1:] is the PCM
 ///   0x01  TIMELINE sync — `[flags u8][positionMs f64 BE]`
 ///           flags bit0 = running, bit1 = cut (discard everything buffered)
 pub struct QuicPcmRelay {
@@ -152,7 +154,7 @@ fn make_encoder(bitrate: i32) -> Result<crate::opus::Encoder, crate::opus::Error
 impl QuicPcmRelay {
     pub fn new(code: String) -> Arc<Self> {
         // Tier encoders are made lazily; open one now only to fail loudly at startup.
-        let ok = match make_encoder(config::QUIC_QUALITIES[0].1) {
+        let ok = match make_encoder(config::QUIC_OPUS_BITRATE) {
             Ok(_) => true,
             Err(e) => {
                 eprintln!("[quic {code}] failed to open libopus encoder — lobby audio will not work ({e})");
@@ -261,6 +263,21 @@ impl QuicPcmRelay {
         let mut out = [0u8; 4000];
         for q in 0..s.encs.len() {
             if !s.listeners.iter().any(|(lq, _)| *lq == q) {
+                continue;
+            }
+            if config::quality_is_pcm(q) {
+                // Lossless tier: the relay's PCM goes out as-is (3841 bytes, fits the u16 length).
+                s.bytes_out += pcm.len() as u64;
+                let mut v = Vec::with_capacity(pcm.len() + 3);
+                v.extend_from_slice(&((pcm.len() + 1) as u16).to_be_bytes());
+                v.push(2);
+                v.extend_from_slice(pcm);
+                let framed = Bytes::from(v);
+                for (lq, l) in &s.listeners {
+                    if *lq == q {
+                        l.push(framed.clone());
+                    }
+                }
                 continue;
             }
             if s.encs[q].is_none() {

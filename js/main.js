@@ -41,9 +41,9 @@ const Main = {
       const stored = Store.getItem('nl_gapless');
       S.gaplessEnabled = stored === null ? true : stored === '1';
     } catch (_) {}
-    // Streaming quality: default is the highest tier; a stored pick is
+    // Streaming quality: default is 'high'; a stored pick is
     // validated against the server's tier list once the audio connects.
-    try { S.streamQuality = Store.getItem('nl_stream_quality') || 'highest'; } catch (_) {}
+    try { S.streamQuality = Store.getItem('nl_stream_quality') || 'high'; } catch (_) {}
     // Immediate join from an invite link; if it fails (bad code, wrong
     // password, cancelled prompt) fall through to the usual own lobby.
     if (invite && await Lobby.join(invite.code, displayName, invite.password)) return;

@@ -26,20 +26,31 @@ pub const QUIC_PORT: u16 = NOOBPLAYER_PORT;
 
 /// Opus bitrate (bits/sec) for the live lobby stream. Encoded once per lobby,
 /// not per listener.
-pub const QUIC_OPUS_BITRATE: i32 = 160000;
+pub const QUIC_OPUS_BITRATE: i32 = 510000;
 
-/// Selectable lobby stream qualities: (id, Opus bits/sec), best first. Every tier is
-/// exposed as its own endpoint, /api/lobby/<code>/audio/<id>, so a listener can switch
-/// by opening the next one while the old one still plays. A tier is only encoded while
-/// somebody is listening to it. The first entry is the default (plain /audio maps to
-/// it too) and should stay in sync with QUIC_OPUS_BITRATE above.
+/// Bits/sec of the relay's raw PCM (48 kHz x 2 ch x 16 bit). A tier with exactly this
+/// "bitrate" is sent as raw PCM, not Opus.
+pub const QUIC_PCM_BITRATE: i32 = 1_536_000;
+
+/// Selectable lobby stream qualities: (id, bits/sec), best first. Every tier is exposed
+/// as its own endpoint, /api/lobby/<code>/audio/<id>, so a listener can switch by
+/// opening the next one while the old one still plays. A tier is only produced while
+/// somebody is listening to it. "highest" is the relay's PCM passed through untouched
+/// (QUIC_PCM_BITRATE); the rest are Opus (510 kbps is libopus's stereo maximum).
 pub const QUIC_QUALITIES: &[(&str, i32)] = &[
-    ("highest", QUIC_OPUS_BITRATE),
-    ("high", 128000),
-    ("medium", 96000),
-    ("low", 64000),
+    ("highest", QUIC_PCM_BITRATE),
+    ("high", QUIC_OPUS_BITRATE),
+    ("medium", 160000),
+    ("low", 96000),
     ("lowest", 32000),
 ];
+
+/// Tier used by plain /audio and for listeners that don't pick one.
+pub const QUIC_DEFAULT_QUALITY: &str = "high";
+
+pub fn quality_is_pcm(idx: usize) -> bool {
+    QUIC_QUALITIES[idx].1 == QUIC_PCM_BITRATE
+}
 
 /// Index into QUIC_QUALITIES for a quality id.
 pub fn quality_index(id: &str) -> Option<usize> {

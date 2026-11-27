@@ -693,7 +693,7 @@ const Lobby = {
       if (S.qualities.length && !S.qualities.some(q => q.id === S.streamQuality)) S.streamQuality = info.default || S.qualities[0].id;
       UI.updateQualitySelect();
       const url = LobbyAPI.quicUrl(S.lobby.code, info, S.streamQuality);
-      await player.connect(url, info.certHashHex, S.streamQuality);
+      await player.connect(url, info.certHashHex, S.streamQuality, (S.qualities.find(q => q.id === S.streamQuality) || {}).codec);
     } catch (e) {
       console.warn('Failed to connect lobby audio:', e);
       if (opts.strict) throw e;   // the heal loop retries

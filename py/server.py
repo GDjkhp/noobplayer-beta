@@ -520,7 +520,15 @@ def _load_quic_qualities():
 
 QUIC_QUALITIES = _load_quic_qualities()                 # [(id, bits/sec)], best first
 QUIC_QUALITY_BITRATE = dict(QUIC_QUALITIES)
-QUIC_DEFAULT_QUALITY = QUIC_QUALITIES[0][0]
+QUIC_PCM_BITRATE = int(getattr(config, "QUIC_PCM_BITRATE", 1_536_000))
+QUIC_DEFAULT_QUALITY = getattr(config, "QUIC_DEFAULT_QUALITY", None)
+if QUIC_DEFAULT_QUALITY not in QUIC_QUALITY_BITRATE:
+    QUIC_DEFAULT_QUALITY = QUIC_QUALITIES[0][0]
+
+
+def _quality_is_pcm(qid):
+    """The PCM tier skips Opus: the relay's frames go out as-is."""
+    return QUIC_QUALITY_BITRATE[qid] == QUIC_PCM_BITRATE
 
 
 def _quality_label(qid):
@@ -605,6 +613,8 @@ class QuicPcmRelay:
     Wire format on each listener's single unidirectional stream: a
     sequence of [uint16 BE length][payload], where payload[0] is a type:
       0x00  Opus packet (20ms) — payload[1:] is the packet
+      0x02  raw PCM frame (20ms, s16le interleaved stereo) — payload[1:]
+              is the PCM (the lossless "highest" tier; no Opus)
       0x01  TIMELINE sync — [flags u8][positionMs f64 BE]
               positionMs = track position of the NEXT audio packet that
                            follows this message in the stream
@@ -638,7 +648,7 @@ class QuicPcmRelay:
         self._encs = {}
         self.ok = False
         try:
-            self._make_encoder(QUIC_DEFAULT_QUALITY)   # only to fail loudly at startup
+            self._make_encoder(next((q for q, _ in QUIC_QUALITIES if not _quality_is_pcm(q)), None))   # only to fail loudly at startup
             self.ok = True
         except Exception:
             print(f"[quic {code}] failed to open libopus encoder — lobby audio will not work (does this PyAV/ffmpeg build include libopus?)")
@@ -714,6 +724,13 @@ class QuicPcmRelay:
         for listener in self.listeners:
             by_quality.setdefault(listener.quality, []).append(listener)
         for quality, targets in by_quality.items():
+            if _quality_is_pcm(quality):
+                # Lossless tier: type 0x02 = raw s16le PCM frame, no encode.
+                self.bytes_out += len(pcm_bytes)
+                framed = struct.pack(">HB", len(pcm_bytes) + 1, 2) + bytes(pcm_bytes)
+                for listener in targets:
+                    listener.push(framed)
+                continue
             try:
                 enc = self._encs.get(quality)
                 if enc is None:
@@ -2537,7 +2554,7 @@ class LobbyQuicProtocol(QuicConnectionProtocol):
             return
         m = _LOBBY_AUDIO_PATH_RE.match(path)
         lobby = LOBBIES.get(m.group(1).upper()) if m else None
-        # /audio/<quality> picks a tier; plain /audio is the default (highest).
+        # /audio/<quality> picks a tier; plain /audio is the default tier.
         quality = (m.group(2) or QUIC_DEFAULT_QUALITY).lower() if m else None
         if lobby is None or quality not in QUIC_QUALITY_BITRATE:
             reject(b"404")
@@ -2633,7 +2650,7 @@ async def quic_info():
         # one endpoint per quality tier; plain `path` above is the default tier
         "qualityPath": "/api/lobby/{code}/audio/{quality}",
         "qualities": [
-            {"id": qid, "bitrate": bps, "label": _quality_label(qid)}
+            {"id": qid, "bitrate": bps, "label": _quality_label(qid), "codec": "pcm" if _quality_is_pcm(qid) else "opus"}
             for qid, bps in QUIC_QUALITIES
         ],
         "default": QUIC_DEFAULT_QUALITY,

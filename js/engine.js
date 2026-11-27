@@ -965,7 +965,7 @@ const Engine = {
     if (!player || !player.connected) return;   // not streaming right now — the next connect opens this tier
     try {
       const info = await LobbyAPI.quicInfo();
-      await player.switchStream(LobbyAPI.quicUrl(S.lobby.code, info, id), info.certHashHex, id);
+      await player.switchStream(LobbyAPI.quicUrl(S.lobby.code, info, id), info.certHashHex, id, q.codec);
       toast(`Streaming quality: ${q.label}`, 'info', 1500);
     } catch (e) {
       if (e && e.superseded) return;   // a newer pick took over

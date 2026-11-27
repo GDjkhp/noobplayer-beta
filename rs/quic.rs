@@ -127,10 +127,10 @@ async fn handle_session(req: wtransport::endpoint::SessionRequest) {
             return;
         }
     }
-    // /audio/<quality> picks a tier; plain /audio is the default (highest).
+    // /audio/<quality> picks a tier; plain /audio is the default tier.
     let caps = AUDIO_PATH_RE.captures(&path);
     let quality = match caps.as_ref().and_then(|m| m.get(2)) {
-        None => Some(0),
+        None => config::quality_index(config::QUIC_DEFAULT_QUALITY),
         Some(q) => config::quality_index(&q.as_str().to_lowercase()),
     };
     let lobby = caps.as_ref().and_then(|m| LOBBIES.lock().get(&m[1].to_uppercase()).cloned());
@@ -187,8 +187,9 @@ pub async fn quic_info() -> Response {
             "id": config::QUIC_QUALITIES[i].0,
             "bitrate": config::QUIC_QUALITIES[i].1,
             "label": config::quality_label(i),
+            "codec": if config::quality_is_pcm(i) { "pcm" } else { "opus" },
         })).collect::<Vec<_>>(),
-        "default": config::QUIC_QUALITIES[0].0,
+        "default": config::QUIC_DEFAULT_QUALITY,
         "host": host,
     }))
 }
