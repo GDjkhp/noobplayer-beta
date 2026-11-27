@@ -370,10 +370,12 @@ const LobbyAPI = {
   async quicInfo() {
     const res = await fetch(`${this.base()}/api/quic-info`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();   // { port, certHashHex, path }
+    return res.json();   // { port, certHashHex, path, qualityPath, qualities: [{ id, bitrate, label }], default, host }
   },
 
-  // Builds the actual WebTransport URL for one lobby's audio session.
+  // Builds the actual WebTransport URL for one lobby's audio session at
+  // the given quality tier (an id from info.qualities; unknown/missing
+  // falls back to the server's default, i.e. highest).
   // WebTransport always uses an https:// URL even though the real
   // transport underneath is QUIC/UDP on its own port (see QUIC_PORT in
   // config.py) — and per the WebTransport spec, serverCertificateHashes
@@ -387,7 +389,7 @@ const LobbyAPI = {
   // hostname from JS, but "localhost" specifically is safe to hardcode.
   // A real (CA-signed, non-pinned) deployment wouldn't hit this at all —
   // see the comment in WebTransportPlayer.connect for that path.
-  quicUrl(code, info) {
+  quicUrl(code, info, quality) {
     let host = new URL(this.base()).hostname;
     if (host === 'localhost') host = '127.0.0.1';
     else if (info.host) host = info.host;
@@ -396,7 +398,12 @@ const LobbyAPI = {
       err.nonRetryable = true;   // a config problem — reconnecting can't fix it
       throw err;
     }
-    const path = info.path.replace('{code}', code);
+    // One endpoint per quality tier. Servers that predate tiers have no
+    // `qualityPath`/`qualities` and just serve the single plain path.
+    const tier = (info.qualities || []).some(q => q.id === quality) ? quality : (info.default || 'highest');
+    const path = (info.qualityPath && info.qualities && info.qualities.length)
+      ? info.qualityPath.replace('{code}', code).replace('{quality}', encodeURIComponent(tier))
+      : info.path.replace('{code}', code);
     // Servers with a password only accept the audio session with the access token.
     const tok = Auth.token(this.base());
     return `https://${host}:${info.port}${path}${tok ? '?token=' + encodeURIComponent(tok) : ''}`;

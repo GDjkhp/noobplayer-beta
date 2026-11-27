@@ -36,6 +36,17 @@ const S = {
   // requester, so there's nothing to alternate and it does nothing there.
   fairEnabled: true,
 
+  // Lobby stream quality (lobby mode only — standalone downloads raw PCM
+  // anyway). A per-listener choice: the host, DJs and everyone else each
+  // pick their own, and it's never sent to the server — the relay just
+  // exposes one audio endpoint per tier and this client opens the one it
+  // wants (see Engine.setStreamQuality). Persisted in the Store under
+  // 'nl_stream_quality'; defaults to the highest tier. `qualities` is the
+  // server's tier list ([{ id, bitrate, label }], best first) from
+  // /api/quic-info, filled in when the lobby audio connects.
+  streamQuality: 'highest',
+  qualities: [],
+
   // PCM engine
   player: null,
   fetchCtrl: null,

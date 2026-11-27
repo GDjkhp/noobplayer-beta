@@ -50,6 +50,7 @@ const Standalone = {
     document.getElementById('hdr-standalone').style.display = 'none';
     document.getElementById('sa-disconnect-cfg').style.display = 'none';
     UI.updatePlayerUI(); UI.renderQueue();
+    UI.updateQualitySelect();
     UI.switchTab('config');
     UI.renderConfigTab();
   },

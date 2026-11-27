@@ -60,6 +60,26 @@ const UI = {
       : 'Gapless playback (standalone mode)';
   },
 
+  // Streaming quality picker — lobby mode only (standalone downloads raw
+  // PCM, so there's no bitrate to choose). Deliberately NOT part of
+  // applyLockState: it's a per-listener setting, so the host, DJs and
+  // everyone else can change it. Options come from the server's tier list
+  // as "Highest (160 kbps)".
+  updateQualitySelect() {
+    const wrap = document.getElementById('quality-wrap');
+    const sel = document.getElementById('quality-sel');
+    if (!wrap || !sel) return;
+    const show = S.mode === 'server' && S.lobby.active && S.qualities.length > 0;
+    wrap.style.display = show ? '' : 'none';
+    if (!show) return;
+    const sig = S.qualities.map(q => `${q.id}:${q.label}`).join('|');
+    if (sel.dataset.sig !== sig) {
+      sel.innerHTML = S.qualities.map(q => `<option value="${esc(q.id)}">${esc(q.label)}</option>`).join('');
+      sel.dataset.sig = sig;
+    }
+    sel.value = S.streamQuality;
+  },
+
   // Fair Queue is an ON/OFF state mirrored from the lobby (see
   // Engine._lobbySync). It only means something with more than one
   // person, so it's disabled in standalone as well as for non-hosts.

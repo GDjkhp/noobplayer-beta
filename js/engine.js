@@ -947,6 +947,36 @@ const Engine = {
     toast(`Gapless playback: ${S.gaplessEnabled ? 'ON' : 'OFF'}`, 'info', 1500);
   },
 
+  // Streaming quality (lobby mode only — standalone plays raw PCM). Local
+  // to this listener, so the host, DJs and everyone else can all set it:
+  // nothing is sent to the server. The relay exposes one endpoint per
+  // tier, so switching just opens the new tier's stream next to the
+  // playing one and hands over on a frame boundary (see
+  // WebTransportPlayer.switchStream) — playback never stops. The choice is
+  // remembered, and every (re)connect afterwards opens that tier.
+  async setStreamQuality(id) {
+    if (S.mode !== 'server' || !S.lobby.active) return;
+    const q = S.qualities.find(x => x.id === id);
+    if (!q) { UI.updateQualitySelect(); return; }
+    S.streamQuality = id;
+    try { Store.setItem('nl_stream_quality', id); } catch (_) {}
+    UI.updateQualitySelect();
+    const player = S.player;
+    if (!player || !player.connected) return;   // not streaming right now — the next connect opens this tier
+    try {
+      const info = await LobbyAPI.quicInfo();
+      await player.switchStream(LobbyAPI.quicUrl(S.lobby.code, info, id), info.certHashHex, id);
+      toast(`Streaming quality: ${q.label}`, 'info', 1500);
+    } catch (e) {
+      if (e && e.superseded) return;   // a newer pick took over
+      // The old stream is still playing — show what's actually in use.
+      const cur = S.qualities.find(x => x.id === player.quality);
+      if (cur) S.streamQuality = cur.id;
+      UI.updateQualitySelect();
+      toast(`Couldn't switch quality: ${e.message}`, 'error', 4000);
+    }
+  },
+
   /* ───────── called by Lobby.onState() to drive WebTransportPlayer off server-authoritative state ─────────
      Lobby mode no longer runs a local NodeLink PCM fetch at all — the
      server produces the track's PCM once and fans it out raw over QUIC
@@ -998,6 +1028,7 @@ const Engine = {
     UI.updateLoopButton();
     UI.updateGaplessButton();
     UI.updateFairButton();
+    UI.updateQualitySelect();
     UI.updateQueueHeader();
     UI.renderQueue();
 

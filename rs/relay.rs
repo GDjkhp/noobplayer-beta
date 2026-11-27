@@ -101,17 +101,21 @@ impl WtListener {
 
 struct QState {
     code: String,
-    listeners: Vec<Arc<WtListener>>,
+    /// (quality tier = index into config::QUIC_QUALITIES, listener)
+    listeners: Vec<(usize, Arc<WtListener>)>,
     bytes_out: u64,
     pos_ms: f64,
     running: bool,
     since_sync: u32,
     last_push: Option<Instant>,
-    enc: Option<crate::opus::Encoder>,
+    /// One encoder per quality tier, created when the tier gets its first listener
+    /// and dropped when its last one leaves.
+    encs: Vec<Option<crate::opus::Encoder>>,
     ok: bool,
 }
 
-/// Fans the real-time-paced PCM out to every listener, Opus-encoded ONCE here.
+/// Fans the real-time-paced PCM out to every listener, Opus-encoded ONCE per quality
+/// tier that currently has listeners (see config::QUIC_QUALITIES).
 ///
 /// Wire format on each listener's single unidirectional stream: a sequence of
 /// `[uint16 BE length][payload]`, where payload[0] is a type:
@@ -135,9 +139,9 @@ fn sync_packet(pos_ms: f64, running: bool, cut: bool) -> Bytes {
     Bytes::from(v)
 }
 
-fn make_encoder() -> Result<crate::opus::Encoder, crate::opus::Error> {
+fn make_encoder(bitrate: i32) -> Result<crate::opus::Encoder, crate::opus::Error> {
     let mut enc = crate::opus::Encoder::new(PCM_RATE as u32, crate::opus::Channels::Stereo, crate::opus::Application::Audio)?;
-    enc.set_bitrate(crate::opus::Bitrate::Bits(config::QUIC_OPUS_BITRATE))?;
+    enc.set_bitrate(crate::opus::Bitrate::Bits(bitrate))?;
     enc.set_vbr(true)?;
     enc.set_vbr_constraint(false)?;
     enc.set_complexity(10)?;
@@ -147,11 +151,12 @@ fn make_encoder() -> Result<crate::opus::Encoder, crate::opus::Error> {
 
 impl QuicPcmRelay {
     pub fn new(code: String) -> Arc<Self> {
-        let (enc, ok) = match make_encoder() {
-            Ok(e) => (Some(e), true),
+        // Tier encoders are made lazily; open one now only to fail loudly at startup.
+        let ok = match make_encoder(config::QUIC_QUALITIES[0].1) {
+            Ok(_) => true,
             Err(e) => {
                 eprintln!("[quic {code}] failed to open libopus encoder — lobby audio will not work ({e})");
-                (None, false)
+                false
             }
         };
         Arc::new(Self {
@@ -163,7 +168,7 @@ impl QuicPcmRelay {
                 running: false,
                 since_sync: 0,
                 last_push: None,
-                enc,
+                encs: (0..config::QUIC_QUALITIES.len()).map(|_| None).collect(),
                 ok,
             }),
         })
@@ -186,7 +191,7 @@ impl QuicPcmRelay {
     }
 
     fn broadcast(s: &QState, framed: &Bytes) {
-        for l in &s.listeners {
+        for (_, l) in &s.listeners {
             l.push(framed.clone());
         }
     }
@@ -202,64 +207,100 @@ impl QuicPcmRelay {
         Self::broadcast(&s, &p);
     }
 
-    pub fn add_listener(&self, listener: Arc<WtListener>) {
+    /// `quality` indexes config::QUIC_QUALITIES.
+    pub fn add_listener(&self, listener: Arc<WtListener>, quality: usize) {
         let mut s = self.s.lock();
-        if !s.listeners.iter().any(|l| Arc::ptr_eq(l, &listener)) {
-            s.listeners.push(listener.clone());
+        if !s.listeners.iter().any(|(_, l)| Arc::ptr_eq(l, &listener)) {
+            s.listeners.push((quality, listener.clone()));
         }
         // A joiner needs the timeline before its first audio packet.
         listener.push(sync_packet(s.pos_ms, s.running, false));
     }
 
     pub fn remove_listener(&self, listener: &Arc<WtListener>) {
-        self.s.lock().listeners.retain(|l| !Arc::ptr_eq(l, listener));
+        {
+            let mut s = self.s.lock();
+            s.listeners.retain(|(_, l)| !Arc::ptr_eq(l, listener));
+            // Tiers nobody listens to anymore stop being encoded.
+            let st = &mut *s;
+            for (q, enc) in st.encs.iter_mut().enumerate() {
+                if enc.is_some() && !st.listeners.iter().any(|(lq, _)| *lq == q) {
+                    *enc = None;
+                }
+            }
+        }
         listener.close();
     }
 
     /// Called for every 20ms PCM frame. `silence=true` frames never advance the
     /// track timeline.
     pub fn push(&self, pcm: &[u8], silence: bool) {
-        let mut s = self.s.lock();
-        if !s.ok {
+        let mut guard = self.s.lock();
+        if !guard.ok {
             return;
         }
+        let s = &mut *guard;
         let now = Instant::now();
         let stalled = s.last_push.map(|t| now.duration_since(t).as_secs_f64() > STALL_SECONDS).unwrap_or(false);
         s.last_push = Some(now);
         if !s.listeners.is_empty() && (stalled || s.since_sync >= SYNC_EVERY_FRAMES) {
             s.since_sync = 0;
             let p = sync_packet(s.pos_ms, s.running, false);
-            Self::broadcast(&s, &p);
+            for (_, l) in &s.listeners {
+                l.push(p.clone());
+            }
         }
         s.since_sync += 1;
-        let samples: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-        let mut out = [0u8; 4000];
-        let n = match s.enc.as_mut().map(|e| e.encode(&samples, &mut out)) {
-            Some(Ok(n)) => n,
-            Some(Err(e)) => {
-                eprintln!("[quic {}] opus encode failed: {e}", s.code);
-                return;
-            }
-            None => return,
-        };
         if s.running && !silence {
             s.pos_ms += PCM_FRAME_SAMPLES as f64 * 1000.0 / PCM_RATE as f64;
         }
-        s.bytes_out += n as u64;
-        if !s.listeners.is_empty() {
+        if s.listeners.is_empty() {
+            return;
+        }
+        let samples: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let mut out = [0u8; 4000];
+        for q in 0..s.encs.len() {
+            if !s.listeners.iter().any(|(lq, _)| *lq == q) {
+                continue;
+            }
+            if s.encs[q].is_none() {
+                match make_encoder(config::QUIC_QUALITIES[q].1) {
+                    Ok(e) => s.encs[q] = Some(e),
+                    Err(e) => {
+                        eprintln!("[quic {}] failed to open {} encoder: {e}", s.code, config::QUIC_QUALITIES[q].0);
+                        continue;
+                    }
+                }
+            }
+            let n = match s.encs[q].as_mut().map(|e| e.encode(&samples, &mut out)) {
+                Some(Ok(n)) => n,
+                Some(Err(e)) => {
+                    eprintln!("[quic {}] opus encode failed ({}): {e}", s.code, config::QUIC_QUALITIES[q].0);
+                    continue;
+                }
+                None => continue,
+            };
+            s.bytes_out += n as u64;
             let mut v = Vec::with_capacity(n + 3);
             v.extend_from_slice(&((n + 1) as u16).to_be_bytes());
             v.push(0);
             v.extend_from_slice(&out[..n]);
             let framed = Bytes::from(v);
-            Self::broadcast(&s, &framed);
+            for (lq, l) in &s.listeners {
+                if *lq == q {
+                    l.push(framed.clone());
+                }
+            }
         }
     }
 
     pub fn close(&self) {
         let mut s = self.s.lock();
-        for l in s.listeners.drain(..) {
+        for (_, l) in s.listeners.drain(..) {
             l.close();
+        }
+        for e in s.encs.iter_mut() {
+            *e = None;
         }
         s.ok = false;
     }

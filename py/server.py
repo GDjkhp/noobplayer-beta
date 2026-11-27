@@ -510,6 +510,24 @@ WT_LISTENER_QUEUE_FRAMES = 200
 IDLE_KEEPALIVE_SECONDS = 1.0
 
 
+# ── Stream quality tiers (see QUIC_QUALITIES in config.py) ──
+def _load_quic_qualities():
+    q = getattr(config, "QUIC_QUALITIES", None)
+    if not q:
+        q = [("highest", getattr(config, "QUIC_OPUS_BITRATE", 160000))]
+    return [(str(n), int(b)) for n, b in q]
+
+
+QUIC_QUALITIES = _load_quic_qualities()                 # [(id, bits/sec)], best first
+QUIC_QUALITY_BITRATE = dict(QUIC_QUALITIES)
+QUIC_DEFAULT_QUALITY = QUIC_QUALITIES[0][0]
+
+
+def _quality_label(qid):
+    """'Highest (160 kbps)'"""
+    return f"{qid.capitalize()} ({QUIC_QUALITY_BITRATE[qid] // 1000} kbps)"
+
+
 # ── QUIC / WebTransport listener plumbing ──
 #
 # One WtListener per connected browser tab's WebTransport session for a
@@ -536,6 +554,7 @@ class WtListener:
         # through the existing REST + Socket.IO channels, untouched by
         # any of this.
         self.stream_id = protocol.http.create_webtransport_stream(session_id, is_unidirectional=True)
+        self.quality = QUIC_DEFAULT_QUALITY   # which tier's Opus stream this listener gets
         self.queue = asyncio.Queue(maxsize=WT_LISTENER_QUEUE_FRAMES)
         self.closed = False
         self._task = asyncio.create_task(self._writer())
@@ -580,8 +599,8 @@ class WtListener:
 class QuicPcmRelay:
     """Fans the real-time-paced PCM the relay produces (see
     LobbyRelay.feed_chunk / _feed_silence) out to every WtListener
-    currently connected for this lobby, Opus-encoded ONCE here (one
-    encoder per lobby, not per listener).
+    currently connected for this lobby, Opus-encoded ONCE per quality tier
+    that currently has listeners (see QUIC_QUALITIES) — never per listener.
 
     Wire format on each listener's single unidirectional stream: a
     sequence of [uint16 BE length][payload], where payload[0] is a type:
@@ -614,23 +633,28 @@ class QuicPcmRelay:
         self.running = False        # is that position advancing in real time?
         self._since_sync = 0
         self._last_push = None
-        self._pts = 0
-        self._enc = None
+        # One libopus encoder per quality tier, created when the tier gets its
+        # first listener and dropped when its last one leaves: {id: [ctx, pts]}
+        self._encs = {}
         self.ok = False
         try:
-            ctx = av.CodecContext.create("libopus", "w")
-            ctx.sample_rate = PCM_RATE
-            ctx.layout = "stereo"
-            ctx.format = "s16"
-            ctx.bit_rate = int(getattr(config, "QUIC_OPUS_BITRATE", 160000))
-            ctx.time_base = Fraction(1, PCM_RATE)
-            ctx.options = {"application": "audio", "frame_duration": "20", "vbr": "on"}
-            ctx.open()
-            self._enc = ctx
+            self._make_encoder(QUIC_DEFAULT_QUALITY)   # only to fail loudly at startup
             self.ok = True
         except Exception:
             print(f"[quic {code}] failed to open libopus encoder — lobby audio will not work (does this PyAV/ffmpeg build include libopus?)")
             traceback.print_exc()
+
+    @staticmethod
+    def _make_encoder(quality):
+        ctx = av.CodecContext.create("libopus", "w")
+        ctx.sample_rate = PCM_RATE
+        ctx.layout = "stereo"
+        ctx.format = "s16"
+        ctx.bit_rate = QUIC_QUALITY_BITRATE[quality]
+        ctx.time_base = Fraction(1, PCM_RATE)
+        ctx.options = {"application": "audio", "frame_duration": "20", "vbr": "on"}
+        ctx.open()
+        return ctx
 
     @staticmethod
     def _sync_packet(pos_ms, running, cut):
@@ -650,7 +674,9 @@ class QuicPcmRelay:
         self._since_sync = 0
         self._broadcast(self._sync_packet(self.pos_ms, self.running, cut))
 
-    def add_listener(self, listener):
+    def add_listener(self, listener, quality=None):
+        if quality in QUIC_QUALITY_BITRATE:
+            listener.quality = quality
         self.listeners.add(listener)
         # A joiner needs the timeline before its first audio packet.
         listener.push(self._sync_packet(self.pos_ms, self.running, False))
@@ -658,6 +684,10 @@ class QuicPcmRelay:
     def remove_listener(self, listener):
         self.listeners.discard(listener)
         listener.close()
+        # Tiers nobody listens to anymore stop being encoded.
+        live = {l.quality for l in self.listeners}
+        for q in [q for q in self._encs if q not in live]:
+            del self._encs[q]
 
     def push(self, pcm_bytes, silence=False):
         """Called by the relay for every 20ms PCM frame. `silence=True`
@@ -671,26 +701,41 @@ class QuicPcmRelay:
             self._since_sync = 0
             self._broadcast(self._sync_packet(self.pos_ms, self.running, False))
         self._since_sync += 1
+        if self.running and not silence:
+            self.pos_ms += PCM_FRAME_SAMPLES * 1000.0 / PCM_RATE
+        if not self.listeners:
+            return
         try:
             frame = LobbyRelay._pcm_to_frame(pcm_bytes)
-            frame.pts = self._pts
-            self._pts += PCM_FRAME_SAMPLES
-            packets = self._enc.encode(frame)
         except Exception:
             traceback.print_exc()
             return
-        if self.running and not silence:
-            self.pos_ms += PCM_FRAME_SAMPLES * 1000.0 / PCM_RATE
-        for pkt in packets:
-            data = bytes(pkt)
-            self.bytes_out += len(data)
-            if self.listeners:
-                self._broadcast(struct.pack(">HB", len(data) + 1, 0) + data)
+        by_quality = {}
+        for listener in self.listeners:
+            by_quality.setdefault(listener.quality, []).append(listener)
+        for quality, targets in by_quality.items():
+            try:
+                enc = self._encs.get(quality)
+                if enc is None:
+                    enc = self._encs[quality] = [self._make_encoder(quality), 0]
+                frame.pts = enc[1]
+                enc[1] += PCM_FRAME_SAMPLES
+                packets = enc[0].encode(frame)
+            except Exception:
+                traceback.print_exc()
+                continue
+            for pkt in packets:
+                data = bytes(pkt)
+                self.bytes_out += len(data)
+                framed = struct.pack(">HB", len(data) + 1, 0) + data
+                for listener in targets:
+                    listener.push(framed)
 
     def close(self):
         for listener in list(self.listeners):
             listener.close()
         self.listeners.clear()
+        self._encs.clear()
         self.ok = False
 
 
@@ -2426,7 +2471,7 @@ async def _quic_cert_rotation_loop(configuration):
             traceback.print_exc()
 
 
-_LOBBY_AUDIO_PATH_RE = re.compile(r"^/api/lobby/([A-Za-z0-9]{6})/audio$")
+_LOBBY_AUDIO_PATH_RE = re.compile(r"^/api/lobby/([A-Za-z0-9]{6})/audio(?:/([A-Za-z]+))?$")
 
 
 class LobbyQuicProtocol(QuicConnectionProtocol):
@@ -2492,7 +2537,9 @@ class LobbyQuicProtocol(QuicConnectionProtocol):
             return
         m = _LOBBY_AUDIO_PATH_RE.match(path)
         lobby = LOBBIES.get(m.group(1).upper()) if m else None
-        if lobby is None:
+        # /audio/<quality> picks a tier; plain /audio is the default (highest).
+        quality = (m.group(2) or QUIC_DEFAULT_QUALITY).lower() if m else None
+        if lobby is None or quality not in QUIC_QUALITY_BITRATE:
             reject(b"404")
             return
 
@@ -2505,8 +2552,8 @@ class LobbyQuicProtocol(QuicConnectionProtocol):
 
         listener = WtListener(self, session_id)
         self._listeners[session_id] = listener
-        lobby.relay.audio_out.add_listener(listener)
-        print(f"[quic {lobby.code}] listener connected ({len(lobby.relay.audio_out.listeners)} total)")
+        lobby.relay.audio_out.add_listener(listener, quality)
+        print(f"[quic {lobby.code}] listener connected @ {quality} ({len(lobby.relay.audio_out.listeners)} total)")
         listener._lobby_relay = lobby.relay  # so _cleanup_listeners below can unregister it
 
     def _cleanup_listeners(self):
@@ -2583,6 +2630,13 @@ async def quic_info():
         "port": QUIC_PORT,
         "certHashHex": _quic_cert_hash_hex,
         "path": "/api/lobby/{code}/audio",
+        # one endpoint per quality tier; plain `path` above is the default tier
+        "qualityPath": "/api/lobby/{code}/audio/{quality}",
+        "qualities": [
+            {"id": qid, "bitrate": bps, "label": _quality_label(qid)}
+            for qid, bps in QUIC_QUALITIES
+        ],
+        "default": QUIC_DEFAULT_QUALITY,
         "host": getattr(config, "QUIC_PUBLIC_IP", "") or None,
     })
 

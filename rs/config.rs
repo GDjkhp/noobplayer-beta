@@ -28,6 +28,32 @@ pub const QUIC_PORT: u16 = NOOBPLAYER_PORT;
 /// not per listener.
 pub const QUIC_OPUS_BITRATE: i32 = 160000;
 
+/// Selectable lobby stream qualities: (id, Opus bits/sec), best first. Every tier is
+/// exposed as its own endpoint, /api/lobby/<code>/audio/<id>, so a listener can switch
+/// by opening the next one while the old one still plays. A tier is only encoded while
+/// somebody is listening to it. The first entry is the default (plain /audio maps to
+/// it too) and should stay in sync with QUIC_OPUS_BITRATE above.
+pub const QUIC_QUALITIES: &[(&str, i32)] = &[
+    ("highest", QUIC_OPUS_BITRATE),
+    ("high", 128000),
+    ("medium", 96000),
+    ("low", 64000),
+    ("lowest", 32000),
+];
+
+/// Index into QUIC_QUALITIES for a quality id.
+pub fn quality_index(id: &str) -> Option<usize> {
+    QUIC_QUALITIES.iter().position(|(n, _)| *n == id)
+}
+
+/// "Highest (160 kbps)"
+pub fn quality_label(idx: usize) -> String {
+    let (id, bps) = QUIC_QUALITIES[idx];
+    let mut c = id.chars();
+    let name: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
+    format!("{} ({} kbps)", name, bps / 1000)
+}
+
 /// The IP address browsers should actually open the WebTransport session to,
 /// when this deployment sits behind a real domain name. WebTransport's
 /// serverCertificateHashes pinning is ONLY accepted by browsers when the

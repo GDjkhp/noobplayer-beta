@@ -28,7 +28,7 @@ const QUIC_CERT_ROTATE_DAYS: u64 = 5; // re-roll well inside the validity window
 static CERT_HASH_HEX: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 static STARTED: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
 
-static AUDIO_PATH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/api/lobby/([A-Za-z0-9]{6})/audio$").unwrap());
+static AUDIO_PATH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/api/lobby/([A-Za-z0-9]{6})/audio(?:/([A-Za-z]+))?$").unwrap());
 
 /// A fresh self-signed EC (P-256) cert, entirely in memory; updates the pinned hash.
 fn make_identity() -> Result<Identity, String> {
@@ -127,8 +127,14 @@ async fn handle_session(req: wtransport::endpoint::SessionRequest) {
             return;
         }
     }
-    let lobby = AUDIO_PATH_RE.captures(&path).and_then(|m| LOBBIES.lock().get(&m[1].to_uppercase()).cloned());
-    let Some(lobby) = lobby else {
+    // /audio/<quality> picks a tier; plain /audio is the default (highest).
+    let caps = AUDIO_PATH_RE.captures(&path);
+    let quality = match caps.as_ref().and_then(|m| m.get(2)) {
+        None => Some(0),
+        Some(q) => config::quality_index(&q.as_str().to_lowercase()),
+    };
+    let lobby = caps.as_ref().and_then(|m| LOBBIES.lock().get(&m[1].to_uppercase()).cloned());
+    let (Some(lobby), Some(quality)) = (lobby, quality) else {
         req.not_found().await;
         return;
     };
@@ -145,8 +151,8 @@ async fn handle_session(req: wtransport::endpoint::SessionRequest) {
     };
     let listener = WtListener::new();
     let relay: Arc<QuicPcmRelay> = lobby.relay.audio_out.clone();
-    relay.add_listener(listener.clone());
-    println!("[quic {}] listener connected ({} total)", lobby.code(), relay.listener_count());
+    relay.add_listener(listener.clone(), quality);
+    println!("[quic {}] listener connected @ {} ({} total)", lobby.code(), config::QUIC_QUALITIES[quality].0, relay.listener_count());
 
     let l2 = listener.clone();
     let writer = async {
@@ -175,6 +181,14 @@ pub async fn quic_info() -> Response {
         "port": config::QUIC_PORT,
         "certHashHex": hash,
         "path": "/api/lobby/{code}/audio",
+        // one endpoint per quality tier; plain `path` above is the default tier
+        "qualityPath": "/api/lobby/{code}/audio/{quality}",
+        "qualities": (0..config::QUIC_QUALITIES.len()).map(|i| json!({
+            "id": config::QUIC_QUALITIES[i].0,
+            "bitrate": config::QUIC_QUALITIES[i].1,
+            "label": config::quality_label(i),
+        })).collect::<Vec<_>>(),
+        "default": config::QUIC_QUALITIES[0].0,
         "host": host,
     }))
 }

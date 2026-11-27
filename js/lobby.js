@@ -647,6 +647,7 @@ const Lobby = {
     document.getElementById('chat-users-count').textContent = '';
     UI.updatePlayerUI(); UI.renderQueue();
     UI.updateLoopButton(); UI.updateQueueHeader();
+    UI.updateQualitySelect();
 
     if (autoRejoin) {
       const lobbyName = Store.getItem('nl_lobby_name') || 'New Lobby';
@@ -687,8 +688,12 @@ const Lobby = {
     };
     try {
       const info = await LobbyAPI.quicInfo();
-      const url = LobbyAPI.quicUrl(S.lobby.code, info);
-      await player.connect(url, info.certHashHex);
+      S.qualities = info.qualities || [];
+      // A stored choice the server no longer offers falls back to its default.
+      if (S.qualities.length && !S.qualities.some(q => q.id === S.streamQuality)) S.streamQuality = info.default || S.qualities[0].id;
+      UI.updateQualitySelect();
+      const url = LobbyAPI.quicUrl(S.lobby.code, info, S.streamQuality);
+      await player.connect(url, info.certHashHex, S.streamQuality);
     } catch (e) {
       console.warn('Failed to connect lobby audio:', e);
       if (opts.strict) throw e;   // the heal loop retries

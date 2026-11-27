@@ -40,6 +40,20 @@ QUIC_PORT = NOOBPLAYER_PORT
 # (96000-128000) to save more. Encoded once per lobby, not per listener.
 QUIC_OPUS_BITRATE = 160000
 
+# Selectable lobby stream qualities: (id, Opus bits/sec), best first. Every
+# tier is exposed as its own endpoint, /api/lobby/<code>/audio/<id>, so a
+# listener can switch by opening the next one while the old one still plays.
+# A tier is only encoded while somebody is listening to it. The first entry
+# is the default (plain /audio maps to it too) and should match
+# QUIC_OPUS_BITRATE above.
+QUIC_QUALITIES = [
+    ("highest", QUIC_OPUS_BITRATE),
+    ("high", 128000),
+    ("medium", 96000),
+    ("low", 64000),
+    ("lowest", 32000),
+]
+
 # The IP address browsers should actually open the WebTransport session
 # to, when this deployment sits behind a real domain name (like a
 # Hostinger VPS fronted by Traefik/DNS — NODELINK_HOST (in .env) being a
