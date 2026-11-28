@@ -514,7 +514,7 @@ IDLE_KEEPALIVE_SECONDS = 1.0
 def _load_quic_qualities():
     q = getattr(config, "QUIC_QUALITIES", None)
     if not q:
-        q = [("highest", getattr(config, "QUIC_OPUS_BITRATE", 160000))]
+        q = [("high", getattr(config, "QUIC_OPUS_BITRATE", 160000))]
     return [(str(n), int(b)) for n, b in q]
 
 
@@ -533,7 +533,7 @@ def _quality_is_pcm(qid):
 
 def _quality_label(qid):
     """'Highest (160 kbps)'"""
-    return f"{qid.capitalize()} ({QUIC_QUALITY_BITRATE[qid] // 1000} kbps)"
+    return f"{qid.replace('-', ' ').capitalize()} ({QUIC_QUALITY_BITRATE[qid] // 1000} kbps)"
 
 
 # ── QUIC / WebTransport listener plumbing ──
@@ -614,7 +614,7 @@ class QuicPcmRelay:
     sequence of [uint16 BE length][payload], where payload[0] is a type:
       0x00  Opus packet (20ms) — payload[1:] is the packet
       0x02  raw PCM frame (20ms, s16le interleaved stereo) — payload[1:]
-              is the PCM (the lossless "highest" tier; no Opus)
+              is the PCM (the lossless tier; no Opus)
       0x01  TIMELINE sync — [flags u8][positionMs f64 BE]
               positionMs = track position of the NEXT audio packet that
                            follows this message in the stream
@@ -2488,7 +2488,7 @@ async def _quic_cert_rotation_loop(configuration):
             traceback.print_exc()
 
 
-_LOBBY_AUDIO_PATH_RE = re.compile(r"^/api/lobby/([A-Za-z0-9]{6})/audio(?:/([A-Za-z]+))?$")
+_LOBBY_AUDIO_PATH_RE = re.compile(r"^/api/lobby/([A-Za-z0-9]{6})/audio(?:/([A-Za-z-]+))?$")
 
 
 class LobbyQuicProtocol(QuicConnectionProtocol):

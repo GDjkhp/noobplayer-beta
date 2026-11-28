@@ -28,7 +28,7 @@ const QUIC_CERT_ROTATE_DAYS: u64 = 5; // re-roll well inside the validity window
 static CERT_HASH_HEX: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 static STARTED: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
 
-static AUDIO_PATH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/api/lobby/([A-Za-z0-9]{6})/audio(?:/([A-Za-z]+))?$").unwrap());
+static AUDIO_PATH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/api/lobby/([A-Za-z0-9]{6})/audio(?:/([A-Za-z-]+))?$").unwrap());
 
 /// A fresh self-signed EC (P-256) cert, entirely in memory; updates the pinned hash.
 fn make_identity() -> Result<Identity, String> {
